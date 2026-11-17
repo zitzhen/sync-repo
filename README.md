@@ -32,15 +32,20 @@ GitHub Actions page.
 
 ## Notes
 
-- The workflow syncs branches and tags only. GitHub pull request refs such as
-  `refs/pull/*` are intentionally not pushed because target platforms may reject
-  hidden refs.
+- The workflow syncs branches and tags only, with their full commit history.
+  GitHub pull request refs such as `refs/pull/*` are neither fetched nor pushed;
+  target platforms may reject hidden refs, and fetching them caused large
+  repositories to stall during cloning.
 - GitLab synchronization fetches all Git LFS objects from GitHub and uploads
   them to GitLab before pushing branches and tags. Git LFS must be enabled for
   target projects, and the GitLab token must have permission to upload LFS
   objects.
 - Archived GitHub repositories are skipped.
-- This repository is skipped by default through `SKIP_REPOS: sync-repo` in
-  `.github/workflows/sync-public-repos.yml`.
+- Repositories listed in `SKIP_REPOS` (`sync-repo,.github` in
+  `.github/workflows/sync-public-repos.yml`) are skipped by both sync jobs.
+- Each repository's network operations have a timeout: 10 minutes for clone,
+  fetch and push, and 15 minutes for the GitLab LFS upload. A timed-out
+  repository is recorded as failed but does not block the remaining
+  repositories. Each sync job also has an overall 90-minute timeout.
 - Target repositories must already exist. If a target repository is missing,
   that repository sync will fail so the error is visible in Actions.

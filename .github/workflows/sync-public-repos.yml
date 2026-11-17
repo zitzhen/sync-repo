@@ -116,6 +116,7 @@ jobs:
     name: Sync to Gitee
     needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     env:
       GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
@@ -167,32 +168,47 @@ jobs:
             repo_dir="${tmp_dir}/${repo}.git"
             rm -rf "$repo_dir"
 
-            if git clone --mirror \
+            # 不使用 --mirror：它会拉取全部 ref（含 46 个 refs/pull/*），
+            # 服务端需打包超大 pack，是 BlockIDE 同步卡死的根因。
+            # 改为只取分支与标签，并为每个网络操作设置超时，
+            # 单个仓库卡住只计为失败，不阻塞其余仓库。
+            if timeout -k 30s 600 git clone --no-checkout --no-single-branch \
               "https://github.com/${SOURCE_ORG}/${repo}.git" \
               "$repo_dir"; then
 
               cd "$repo_dir"
 
-              remote_url="https://${gitee_user}:${gitee_token}@gitee.com/${GITEE_ORG}/${repo}.git"
-
-              if git remote get-url gitee >/dev/null 2>&1; then
-                git remote set-url gitee "$remote_url"
-              else
-                git remote add gitee "$remote_url"
-              fi
-
-              if git push --prune gitee \
-                "+refs/heads/*:refs/heads/*" \
+              # clone 后仅默认分支在本地 refs/heads/*，其余在 refs/remotes/origin/*。
+              # 将全部分支落到 refs/sync/heads/* 命名空间后再推送，
+              # 与 GitLab job 保持一致，避免本地分支冲突。
+              if timeout -k 30s 600 git fetch origin \
+                "+refs/heads/*:refs/sync/heads/*" \
                 "+refs/tags/*:refs/tags/*"; then
-                success="$((success + 1))"
-                echo "✓ ${repo}"
+
+                remote_url="https://${gitee_user}:${gitee_token}@gitee.com/${GITEE_ORG}/${repo}.git"
+
+                if git remote get-url gitee >/dev/null 2>&1; then
+                  git remote set-url gitee "$remote_url"
+                else
+                  git remote add gitee "$remote_url"
+                fi
+
+                if timeout -k 30s 600 git push --prune gitee \
+                  "+refs/sync/heads/*:refs/heads/*" \
+                  "+refs/tags/*:refs/tags/*"; then
+                  success="$((success + 1))"
+                  echo "✓ ${repo}"
+                else
+                  failed="$((failed + 1))"
+                  echo "::error::Failed to push ${repo} to Gitee"
+                fi
               else
                 failed="$((failed + 1))"
-                echo "::error::Failed to push ${repo} to Gitee"
+                echo "::error::Failed to fetch refs of ${repo}"
               fi
             else
               failed="$((failed + 1))"
-              echo "::error::Failed to clone ${repo}"
+              echo "::error::Failed to clone ${repo} (timeout or network error)"
             fi
 
             echo "::endgroup::"
@@ -220,6 +236,7 @@ jobs:
     name: Sync to GitLab
     needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     env:
       GITLAB_USERNAME: ${{ secrets.GITLAB_USERNAME }}
@@ -272,38 +289,44 @@ jobs:
             repo_dir="${tmp_dir}/${repo}.git"
             rm -rf "$repo_dir"
 
-            if git clone --no-checkout --no-single-branch \
+            # 每个网络操作设置超时；LFS 上传耗时较长（BlockIDE 实测约 5 分钟），
+            # 单独放宽到 900 秒。单仓库失败只计 failed，不阻塞其余仓库。
+            if timeout -k 30s 600 git clone --no-checkout --no-single-branch \
               "https://github.com/${SOURCE_ORG}/${repo}.git" \
               "$repo_dir"; then
 
               cd "$repo_dir"
 
-              git fetch origin \
+              if timeout -k 30s 600 git fetch origin \
                 "+refs/heads/*:refs/sync/heads/*" \
-                "+refs/tags/*:refs/tags/*"
+                "+refs/tags/*:refs/tags/*"; then
 
-              remote_url="https://${gitlab_user}:${gitlab_token}@${GITLAB_HOST}/${GITLAB_ORG}/${repo}.git"
+                remote_url="https://${gitlab_user}:${gitlab_token}@${GITLAB_HOST}/${GITLAB_ORG}/${repo}.git"
 
-              if git remote get-url gitlab >/dev/null 2>&1; then
-                git remote set-url gitlab "$remote_url"
-              else
-                git remote add gitlab "$remote_url"
-              fi
+                if git remote get-url gitlab >/dev/null 2>&1; then
+                  git remote set-url gitlab "$remote_url"
+                else
+                  git remote add gitlab "$remote_url"
+                fi
 
-              if git lfs fetch --all origin &&
-                git lfs push --all gitlab &&
-                git push --prune gitlab \
-                  "+refs/sync/heads/*:refs/heads/*" \
-                  "+refs/tags/*:refs/tags/*"; then
-                success="$((success + 1))"
-                echo "✓ ${repo}"
+                if timeout -k 30s 600 git lfs fetch --all origin &&
+                  timeout -k 30s 900 git lfs push --all gitlab &&
+                  timeout -k 30s 600 git push --prune gitlab \
+                    "+refs/sync/heads/*:refs/heads/*" \
+                    "+refs/tags/*:refs/tags/*"; then
+                  success="$((success + 1))"
+                  echo "✓ ${repo}"
+                else
+                  failed="$((failed + 1))"
+                  echo "::error::Failed to sync ${repo} to GitLab (LFS or push failed)"
+                fi
               else
                 failed="$((failed + 1))"
-                echo "::error::Failed to sync ${repo} to GitLab"
+                echo "::error::Failed to fetch refs of ${repo}"
               fi
             else
               failed="$((failed + 1))"
-              echo "::error::Failed to clone ${repo}"
+              echo "::error::Failed to clone ${repo} (timeout or network error)"
             fi
 
             echo "::endgroup::"
