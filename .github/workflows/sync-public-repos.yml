@@ -93,7 +93,7 @@ jobs:
 
           repos_json="$(
             printf '%s\n' "${filtered[@]}" |
-              jq -R -s -c 'split("\n") | map(select(length > 0))'
+              jq -R -s -c 'split("\n") | map(select(length > 0)) | map({ repo: . })'
           )"
 
           skipped_json="$(
@@ -110,22 +110,28 @@ jobs:
           echo "Ignored ${#skipped_repos[@]} repositories"
 
   # ──────────────────────────────────────────────
-  # Gitee · 独立同步 Job
+  # Sync · 每个仓库一个独立 Job（matrix）
   # ──────────────────────────────────────────────
-  gitee:
-    name: Sync to Gitee
+  sync:
+    name: Sync ${{ matrix.repo }}
     needs: prepare
     runs-on: ubuntu-latest
-
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.repos) }}
     env:
       GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
       GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+      GITLAB_USERNAME: ${{ secrets.GITLAB_USERNAME }}
+      GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+      GITLAB_HOST: ${{ vars.GITLAB_HOST || 'gitlab.com' }}
 
     steps:
-      - name: Sync repositories
+      - name: Sync repository to Gitee and GitLab
         shell: bash
         env:
-          REPOS: ${{ needs.prepare.outputs.repos }}
+          REPO: ${{ matrix.repo }}
         run: |
           set -Eeuo pipefail
 
@@ -141,109 +147,6 @@ jobs:
 
           require_secret "GITEE_USERNAME" "${GITEE_USERNAME:-}"
           require_secret "GITEE_TOKEN" "${GITEE_TOKEN:-}"
-
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-          git config --global --add safe.directory '*'
-
-          tmp_dir="$(mktemp -d)"
-          trap 'rm -rf "$tmp_dir"' EXIT
-
-          total=0
-          success=0
-          failed=0
-
-          gitee_user="$(jq -rn --arg value "$GITEE_USERNAME" '$value | @uri')"
-          gitee_token="$(jq -rn --arg value "$GITEE_TOKEN" '$value | @uri')"
-
-          while IFS= read -r repo; do
-            [[ -z "$repo" ]] && continue
-
-            total="$((total + 1))"
-
-            echo "::group::Gitee · ${repo}"
-
-            repo_dir="${tmp_dir}/${repo}.git"
-            rm -rf "$repo_dir"
-
-            if git clone --mirror \
-              "https://github.com/${SOURCE_ORG}/${repo}.git" \
-              "$repo_dir"; then
-
-              cd "$repo_dir"
-
-              remote_url="https://${gitee_user}:${gitee_token}@gitee.com/${GITEE_ORG}/${repo}.git"
-
-              if git remote get-url gitee >/dev/null 2>&1; then
-                git remote set-url gitee "$remote_url"
-              else
-                git remote add gitee "$remote_url"
-              fi
-
-              if git push --prune gitee \
-                "+refs/heads/*:refs/heads/*" \
-                "+refs/tags/*:refs/tags/*"; then
-                success="$((success + 1))"
-                echo "✓ ${repo}"
-              else
-                failed="$((failed + 1))"
-                echo "::error::Failed to push ${repo} to Gitee"
-              fi
-            else
-              failed="$((failed + 1))"
-              echo "::error::Failed to clone ${repo}"
-            fi
-
-            echo "::endgroup::"
-          done < <(jq -r '.[]' <<< "$REPOS")
-
-          {
-            echo "## 🦊 Gitee synchronization"
-            echo
-            echo "| Metric | Count |"
-            echo "|---|---:|"
-            echo "| Repositories | ${total} |"
-            echo "| Successful | ${success} |"
-            echo "| Failed | ${failed} |"
-            echo
-            echo "> Source: \`${SOURCE_ORG}\`"
-            echo "> Target: \`${GITEE_ORG}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          [[ "$failed" -eq 0 ]]
-
-  # ──────────────────────────────────────────────
-  # GitLab · 独立同步 Job
-  # ──────────────────────────────────────────────
-  gitlab:
-    name: Sync to GitLab
-    needs: prepare
-    runs-on: ubuntu-latest
-
-    env:
-      GITLAB_USERNAME: ${{ secrets.GITLAB_USERNAME }}
-      GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
-      GITLAB_HOST: ${{ vars.GITLAB_HOST || 'gitlab.com' }}
-
-    steps:
-      - name: Sync repositories
-        shell: bash
-        env:
-          REPOS: ${{ needs.prepare.outputs.repos }}
-        run: |
-          set -Eeuo pipefail
-
-          require_secret() {
-            local name="$1"
-            local value="$2"
-
-            if [[ -z "$value" ]]; then
-              echo "::error::$name is required"
-              exit 1
-            fi
-          }
-
           require_secret "GITLAB_USERNAME" "${GITLAB_USERNAME:-}"
           require_secret "GITLAB_TOKEN" "${GITLAB_TOKEN:-}"
 
@@ -252,78 +155,81 @@ jobs:
             "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global --add safe.directory '*'
 
-          tmp_dir="$(mktemp -d)"
-          trap 'rm -rf "$tmp_dir"' EXIT
+          repo="${REPO}"
 
-          total=0
-          success=0
-          failed=0
+          # ── Gitee · mirror push ──────────────────────────
+          echo "::group::Gitee · ${repo}"
+
+          gitee_user="$(jq -rn --arg value "$GITEE_USERNAME" '$value | @uri')"
+          gitee_token="$(jq -rn --arg value "$GITEE_TOKEN" '$value | @uri')"
+
+          gitee_dir="$(mktemp -d)"
+
+          if git clone --mirror \
+            "https://github.com/${SOURCE_ORG}/${repo}.git" \
+            "${gitee_dir}/${repo}.git"; then
+
+            cd "${gitee_dir}/${repo}.git"
+
+            gitee_url="https://${gitee_user}:${gitee_token}@gitee.com/${GITEE_ORG}/${repo}.git"
+
+            if git remote get-url gitee >/dev/null 2>&1; then
+              git remote set-url gitee "$gitee_url"
+            else
+              git remote add gitee "$gitee_url"
+            fi
+
+            git push --prune gitee \
+              "+refs/heads/*:refs/heads/*" \
+              "+refs/tags/*:refs/tags/*"
+            echo "✓ Gitee · ${repo}"
+          else
+            echo "::error::Failed to clone ${repo} for Gitee"
+            exit 1
+          fi
+
+          rm -rf "$gitee_dir"
+          echo "::endgroup::"
+
+          # ── GitLab · LFS + refs/sync namespace push ──────
+          echo "::group::GitLab · ${repo}"
 
           gitlab_user="$(jq -rn --arg value "$GITLAB_USERNAME" '$value | @uri')"
           gitlab_token="$(jq -rn --arg value "$GITLAB_TOKEN" '$value | @uri')"
 
-          while IFS= read -r repo; do
-            [[ -z "$repo" ]] && continue
+          gitlab_dir="$(mktemp -d)"
 
-            total="$((total + 1))"
+          if git clone --no-checkout --no-single-branch \
+            "https://github.com/${SOURCE_ORG}/${repo}.git" \
+            "${gitlab_dir}/${repo}.git"; then
 
-            echo "::group::GitLab · ${repo}"
+            cd "${gitlab_dir}/${repo}.git"
 
-            repo_dir="${tmp_dir}/${repo}.git"
-            rm -rf "$repo_dir"
+            git fetch origin \
+              "+refs/heads/*:refs/sync/heads/*" \
+              "+refs/tags/*:refs/tags/*"
 
-            if git clone --no-checkout --no-single-branch \
-              "https://github.com/${SOURCE_ORG}/${repo}.git" \
-              "$repo_dir"; then
+            gitlab_url="https://${gitlab_user}:${gitlab_token}@${GITLAB_HOST}/${GITLAB_ORG}/${repo}.git"
 
-              cd "$repo_dir"
-
-              git fetch origin \
-                "+refs/heads/*:refs/sync/heads/*" \
-                "+refs/tags/*:refs/tags/*"
-
-              remote_url="https://${gitlab_user}:${gitlab_token}@${GITLAB_HOST}/${GITLAB_ORG}/${repo}.git"
-
-              if git remote get-url gitlab >/dev/null 2>&1; then
-                git remote set-url gitlab "$remote_url"
-              else
-                git remote add gitlab "$remote_url"
-              fi
-
-              if git lfs fetch --all origin &&
-                git lfs push --all gitlab &&
-                git push --prune gitlab \
-                  "+refs/sync/heads/*:refs/heads/*" \
-                  "+refs/tags/*:refs/tags/*"; then
-                success="$((success + 1))"
-                echo "✓ ${repo}"
-              else
-                failed="$((failed + 1))"
-                echo "::error::Failed to sync ${repo} to GitLab"
-              fi
+            if git remote get-url gitlab >/dev/null 2>&1; then
+              git remote set-url gitlab "$gitlab_url"
             else
-              failed="$((failed + 1))"
-              echo "::error::Failed to clone ${repo}"
+              git remote add gitlab "$gitlab_url"
             fi
 
-            echo "::endgroup::"
-          done < <(jq -r '.[]' <<< "$REPOS")
+            git lfs fetch --all origin &&
+              git lfs push --all gitlab &&
+              git push --prune gitlab \
+                "+refs/sync/heads/*:refs/heads/*" \
+                "+refs/tags/*:refs/tags/*"
+            echo "✓ GitLab · ${repo}"
+          else
+            echo "::error::Failed to clone ${repo} for GitLab"
+            exit 1
+          fi
 
-          {
-            echo "## 🦊 GitLab synchronization"
-            echo
-            echo "| Metric | Count |"
-            echo "|---|---:|"
-            echo "| Repositories | ${total} |"
-            echo "| Successful | ${success} |"
-            echo "| Failed | ${failed} |"
-            echo
-            echo "> Source: \`${SOURCE_ORG}\`"
-            echo "> Target: \`${GITLAB_ORG}\`"
-            echo "> Host: \`${GITLAB_HOST}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          [[ "$failed" -eq 0 ]]
+          rm -rf "$gitlab_dir"
+          echo "::endgroup::"
 
   # ──────────────────────────────────────────────
   # Summary · 总览页面
@@ -333,16 +239,14 @@ jobs:
     if: always()
     needs:
       - prepare
-      - gitee
-      - gitlab
+      - sync
     runs-on: ubuntu-latest
 
     steps:
       - name: Generate summary
         env:
           PREPARE_RESULT: ${{ needs.prepare.result }}
-          GITEE_RESULT: ${{ needs.gitee.result }}
-          GITLAB_RESULT: ${{ needs.gitlab.result }}
+          SYNC_RESULT: ${{ needs.sync.result }}
           REPO_COUNT: ${{ needs.prepare.outputs.count }}
           SKIPPED_COUNT: ${{ needs.prepare.outputs.skipped_count }}
           SKIPPED_REPOS: ${{ needs.prepare.outputs.skipped }}
@@ -371,8 +275,7 @@ jobs:
             echo "| Source | \`${SOURCE_ORG}\` |"
             echo "| Repositories | ${REPO_COUNT:-0} |"
             echo "| Ignored public repositories | ${skipped_count} |"
-            echo "| Gitee | $(status_icon "$GITEE_RESULT") ${GITEE_RESULT} |"
-            echo "| GitLab | $(status_icon "$GITLAB_RESULT") ${GITLAB_RESULT} |"
+            echo "| Sync (Gitee + GitLab) | $(status_icon "$SYNC_RESULT") ${SYNC_RESULT} |"
             echo
             echo "## 🚫 Ignored public repositories"
             echo
@@ -390,8 +293,7 @@ jobs:
             echo "| Job | Status |"
             echo "|---|---|"
             echo "| Prepare | $(status_icon "$PREPARE_RESULT") ${PREPARE_RESULT} |"
-            echo "| Gitee | $(status_icon "$GITEE_RESULT") ${GITEE_RESULT} |"
-            echo "| GitLab | $(status_icon "$GITLAB_RESULT") ${GITLAB_RESULT} |"
+            echo "| Sync (per repository) | $(status_icon "$SYNC_RESULT") ${SYNC_RESULT} |"
             echo
             echo "---"
             echo
