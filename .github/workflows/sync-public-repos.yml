@@ -169,20 +169,22 @@ jobs:
             "https://github.com/${SOURCE_ORG}/${repo}.git" \
             "${gitee_dir}/${repo}.git"; then
 
-            cd "${gitee_dir}/${repo}.git"
+            (
+              cd "${gitee_dir}/${repo}.git"
 
-            gitee_url="https://${gitee_user}:${gitee_token}@gitee.com/${GITEE_ORG}/${repo}.git"
+              gitee_url="https://${gitee_user}:${gitee_token}@gitee.com/${GITEE_ORG}/${repo}.git"
 
-            if git remote get-url gitee >/dev/null 2>&1; then
-              git remote set-url gitee "$gitee_url"
-            else
-              git remote add gitee "$gitee_url"
-            fi
+              if git remote get-url gitee >/dev/null 2>&1; then
+                git remote set-url gitee "$gitee_url"
+              else
+                git remote add gitee "$gitee_url"
+              fi
 
-            git push --prune gitee \
-              "+refs/heads/*:refs/heads/*" \
-              "+refs/tags/*:refs/tags/*"
-            echo "✓ Gitee · ${repo}"
+              git push --prune gitee \
+                "+refs/heads/*:refs/heads/*" \
+                "+refs/tags/*:refs/tags/*"
+              echo "✓ Gitee · ${repo}"
+            )
           else
             echo "::error::Failed to clone ${repo} for Gitee"
             exit 1
@@ -203,26 +205,28 @@ jobs:
             "https://github.com/${SOURCE_ORG}/${repo}.git" \
             "${gitlab_dir}/${repo}.git"; then
 
-            cd "${gitlab_dir}/${repo}.git"
+            (
+              cd "${gitlab_dir}/${repo}.git"
 
-            git fetch origin \
-              "+refs/heads/*:refs/sync/heads/*" \
-              "+refs/tags/*:refs/tags/*"
-
-            gitlab_url="https://${gitlab_user}:${gitlab_token}@${GITLAB_HOST}/${GITLAB_ORG}/${repo}.git"
-
-            if git remote get-url gitlab >/dev/null 2>&1; then
-              git remote set-url gitlab "$gitlab_url"
-            else
-              git remote add gitlab "$gitlab_url"
-            fi
-
-            git lfs fetch --all origin &&
-              git lfs push --all gitlab &&
-              git push --prune gitlab \
-                "+refs/sync/heads/*:refs/heads/*" \
+              git fetch origin \
+                "+refs/heads/*:refs/sync/heads/*" \
                 "+refs/tags/*:refs/tags/*"
-            echo "✓ GitLab · ${repo}"
+
+              gitlab_url="https://${gitlab_user}:${gitlab_token}@${GITLAB_HOST}/${GITLAB_ORG}/${repo}.git"
+
+              if git remote get-url gitlab >/dev/null 2>&1; then
+                git remote set-url gitlab "$gitlab_url"
+              else
+                git remote add gitlab "$gitlab_url"
+              fi
+
+              git lfs fetch --all origin &&
+                git lfs push --all gitlab &&
+                git push --prune gitlab \
+                  "+refs/sync/heads/*:refs/heads/*" \
+                  "+refs/tags/*:refs/tags/*"
+              echo "✓ GitLab · ${repo}"
+            )
           else
             echo "::error::Failed to clone ${repo} for GitLab"
             exit 1
