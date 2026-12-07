@@ -40,6 +40,12 @@ GitHub Actions page.
   target projects, and the GitLab token must have permission to upload LFS
   objects.
 - Archived GitHub repositories are skipped.
+- Transient failures are retried automatically. Rate limiting (HTTP 429),
+  server errors (5xx), and network interruptions are retried up to 3 times with
+  exponential backoff and randomized jitter (roughly 30–60s, then 60–120s).
+  Permanent errors — bad credentials, a missing target repository, a target
+  quota being exceeded, or a rejected pre-receive hook — fail immediately
+  without retrying.
 - This repository is skipped by default through `SKIP_REPOS: sync-repo` in
   `.github/workflows/sync-public-repos.yml`.
 - Target repositories must already exist. If a target repository is missing,

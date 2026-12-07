@@ -155,6 +155,92 @@ jobs:
             "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global --add safe.directory '*'
 
+          # ── Retry helpers ────────────────────────────────────────
+          # 只重试「瞬时」故障：限流(429)、5xx、网络中断。
+          # 认证失败、目标仓库不存在、配额超限、钩子拒绝等永久性错误
+          # 立即失败，避免无意义地放大请求量。
+          RETRY_MAX="${RETRY_MAX:-3}"
+          RETRY_BASE_DELAY="${RETRY_BASE_DELAY:-30}"
+
+          # 防止非法值导致取模除零或死循环
+          [[ "$RETRY_MAX" =~ ^[0-9]+$ ]] && (( RETRY_MAX >= 1 )) || RETRY_MAX=3
+          [[ "$RETRY_BASE_DELAY" =~ ^[0-9]+$ ]] \
+            && (( RETRY_BASE_DELAY >= 1 )) || RETRY_BASE_DELAY=30
+
+          is_transient() {
+            grep -qiE \
+              -e 'rate limit exceeded' \
+              -e 'too many requests' \
+              -e 'returned error: 429' \
+              -e 'returned error: 5[0-9][0-9]' \
+              -e 'http(.*) 5[0-9][0-9]' \
+              -e 'could not resolve host' \
+              -e 'connection (reset|refused|timed out)' \
+              -e 'failed to connect' \
+              -e 'the remote end hung up' \
+              -e 'early eof' \
+              -e 'rpc failed' \
+              -e 'unexpected disconnect' \
+              -e 'operation timed out' \
+              -e 'ssl_error|gnutls_handshake' \
+              "$1"
+          }
+
+          # 用法: run_with_retry <描述> <命令> [参数...]
+          run_with_retry() {
+            local label="$1"
+            shift
+
+            local attempt=1
+            local delay="$RETRY_BASE_DELAY"
+            local logfile status
+
+            while :; do
+              logfile="$(mktemp)"
+
+              status=0
+              "$@" 2>&1 | tee "$logfile" || status="${PIPESTATUS[0]}"
+
+              if [[ "$status" -eq 0 ]]; then
+                rm -f "$logfile"
+                return 0
+              fi
+
+              if ! is_transient "$logfile"; then
+                echo "::error::${label} failed with a non-retryable error"
+                rm -f "$logfile"
+                return "$status"
+              fi
+
+              if (( attempt >= RETRY_MAX )); then
+                echo "::error::${label} still failing after ${RETRY_MAX} attempts (rate limit or network)"
+                rm -f "$logfile"
+                return "$status"
+              fi
+
+              # 指数退避 + 随机抖动，避免所有 job 同时重新压满突发额度
+              local jitter=$(( RANDOM % delay ))
+              local wait=$(( delay + jitter ))
+
+              echo "::warning::${label} hit a transient error; retrying in ${wait}s (attempt $(( attempt + 1 ))/${RETRY_MAX})"
+
+              rm -f "$logfile"
+              sleep "$wait"
+
+              delay=$(( delay * 2 ))
+              attempt=$(( attempt + 1 ))
+            done
+          }
+
+          # clone 会在目标目录留下半成品，重试前必须清理
+          clone_with_cleanup() {
+            local dest="$1"
+            shift
+
+            rm -rf "$dest"
+            git clone "$@" "$dest"
+          }
+
           repo="${REPO}"
 
           # ── Gitee · mirror push ──────────────────────────
@@ -165,9 +251,9 @@ jobs:
 
           gitee_dir="$(mktemp -d)"
 
-          if git clone --mirror \
-            "https://github.com/${SOURCE_ORG}/${repo}.git" \
-            "${gitee_dir}/${repo}.git"; then
+          if run_with_retry "Clone ${repo} (Gitee)" \
+            clone_with_cleanup "${gitee_dir}/${repo}.git" --mirror \
+            "https://github.com/${SOURCE_ORG}/${repo}.git"; then
 
             (
               cd "${gitee_dir}/${repo}.git"
@@ -180,7 +266,8 @@ jobs:
                 git remote add gitee "$gitee_url"
               fi
 
-              git push --prune gitee \
+              run_with_retry "Push ${repo} (Gitee)" \
+                git push --prune gitee \
                 "+refs/heads/*:refs/heads/*" \
                 "+refs/tags/*:refs/tags/*"
               echo "✓ Gitee · ${repo}"
@@ -201,14 +288,16 @@ jobs:
 
           gitlab_dir="$(mktemp -d)"
 
-          if git clone --no-checkout --no-single-branch \
-            "https://github.com/${SOURCE_ORG}/${repo}.git" \
-            "${gitlab_dir}/${repo}.git"; then
+          if run_with_retry "Clone ${repo} (GitLab)" \
+            clone_with_cleanup "${gitlab_dir}/${repo}.git" \
+            --no-checkout --no-single-branch \
+            "https://github.com/${SOURCE_ORG}/${repo}.git"; then
 
             (
               cd "${gitlab_dir}/${repo}.git"
 
-              git fetch origin \
+              run_with_retry "Fetch ${repo}" \
+                git fetch origin \
                 "+refs/heads/*:refs/sync/heads/*" \
                 "+refs/tags/*:refs/tags/*"
 
@@ -220,11 +309,14 @@ jobs:
                 git remote add gitlab "$gitlab_url"
               fi
 
-              git lfs fetch --all origin &&
-                git lfs push --all gitlab &&
+              run_with_retry "LFS fetch ${repo}" git lfs fetch --all origin
+
+              run_with_retry "LFS push ${repo}" git lfs push --all gitlab
+
+              run_with_retry "Push ${repo} (GitLab)" \
                 git push --prune gitlab \
-                  "+refs/sync/heads/*:refs/heads/*" \
-                  "+refs/tags/*:refs/tags/*"
+                "+refs/sync/heads/*:refs/heads/*" \
+                "+refs/tags/*:refs/tags/*"
               echo "✓ GitLab · ${repo}"
             )
           else
