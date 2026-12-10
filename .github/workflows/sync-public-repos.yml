@@ -2,7 +2,8 @@ name: Sync public repositories
 
 on:
   schedule:
-    - cron: "0 * * * *"
+    # 每周一、周三、周六 00:00 UTC 同步
+    - cron: "0 0 * * 1,3,6"
   workflow_dispatch:
 
 permissions:
@@ -17,6 +18,10 @@ env:
   GITEE_ORG: zitzhen
   GITLAB_ORG: zitzhen
   SKIP_REPOS: sync-repo,.github
+  # 仅跳过 Gitee 的仓库（GitLab 照常同步）
+  GITEE_SKIP_REPOS: BlockIDE
+  # 空仓库探测：单仓库 ls-remote 超时时间（秒），超时按非空处理
+  EMPTY_PROBE_TIMEOUT: "60"
 
 jobs:
   # ──────────────────────────────────────────────
@@ -31,6 +36,8 @@ jobs:
       count: ${{ steps.repos.outputs.count }}
       skipped: ${{ steps.repos.outputs.skipped }}
       skipped_count: ${{ steps.repos.outputs.skipped_count }}
+      empty: ${{ steps.repos.outputs.empty }}
+      empty_count: ${{ steps.repos.outputs.empty_count }}
 
     steps:
       - name: Get public repositories
@@ -69,15 +76,39 @@ jobs:
 
           filtered=()
           skipped_repos=()
+          empty_repos=()
+          skipped_list=()
+
+          while IFS= read -r item; do
+            item="${item//[[:space:]]/}"
+            if [[ -n "$item" ]]; then
+              skipped_list+=("$item")
+            fi
+          done < <(tr ',' '\n' <<< "${SKIP_REPOS:-}")
+
+          # 没有任何 head/tag ref 的仓库视为空仓库：不参与同步（否则 clone 出空
+          # 目录、git lfs fetch 直接报错、push 也无内容）。
+          # 注意不能用 GitHub API 的 size 字段判断——它返回的是 KB 且对刚建的空仓库
+          # 也可能是 0，但真正的判据是远端 ref 列表。
+          is_empty_repo() {
+            local name="$1"
+            local rc=0
+
+            # `|| rc=$?` 让它成为复合命令，避免 set -e 在「空仓库」这一正常分支上退出
+            GIT_TERMINAL_PROMPT=0 \
+              timeout -k 10s "${EMPTY_PROBE_TIMEOUT:-60}" \
+              git ls-remote --heads --tags --exit-code \
+              "https://github.com/${SOURCE_ORG}/${name}.git" >/dev/null 2>&1 \
+              || rc=$?
+
+            # 0 = 有 ref；2 = 没有任何 ref（空仓库）；其它（超时/网络/认证）按非空处理
+            [[ "$rc" -eq 2 ]]
+          }
 
           for repo in "${repos[@]}"; do
             skip=false
 
-            IFS=',' read -ra skipped <<< "${SKIP_REPOS:-}"
-
-            for item in "${skipped[@]}"; do
-              item="${item//[[:space:]]/}"
-
+            for item in "${skipped_list[@]}"; do
               if [[ "$repo" == "$item" ]]; then
                 skip=true
                 break
@@ -86,6 +117,8 @@ jobs:
 
             if [[ "$skip" == true ]]; then
               skipped_repos+=("$repo")
+            elif is_empty_repo "$repo"; then
+              empty_repos+=("$repo")
             else
               filtered+=("$repo")
             fi
@@ -101,13 +134,21 @@ jobs:
               jq -R -s -c 'split("\n") | map(select(length > 0))'
           )"
 
+          empty_json="$(
+            printf '%s\n' "${empty_repos[@]}" |
+              jq -R -s -c 'split("\n") | map(select(length > 0))'
+          )"
+
           echo "repos=${repos_json}" >> "$GITHUB_OUTPUT"
           echo "count=${#filtered[@]}" >> "$GITHUB_OUTPUT"
           echo "skipped=${skipped_json}" >> "$GITHUB_OUTPUT"
           echo "skipped_count=${#skipped_repos[@]}" >> "$GITHUB_OUTPUT"
+          echo "empty=${empty_json}" >> "$GITHUB_OUTPUT"
+          echo "empty_count=${#empty_repos[@]}" >> "$GITHUB_OUTPUT"
 
           echo "Found ${#filtered[@]} repositories"
           echo "Ignored ${#skipped_repos[@]} repositories"
+          echo "Skipped ${#empty_repos[@]} empty repositories"
 
   # ──────────────────────────────────────────────
   # Sync · 每个仓库一个独立 Job（matrix）
@@ -145,8 +186,6 @@ jobs:
             fi
           }
 
-          require_secret "GITEE_USERNAME" "${GITEE_USERNAME:-}"
-          require_secret "GITEE_TOKEN" "${GITEE_TOKEN:-}"
           require_secret "GITLAB_USERNAME" "${GITLAB_USERNAME:-}"
           require_secret "GITLAB_TOKEN" "${GITLAB_TOKEN:-}"
 
@@ -241,43 +280,71 @@ jobs:
             git clone "$@" "$dest"
           }
 
+          # 逗号分隔名单匹配（忽略空白），用于按目标平台排除仓库
+          list_contains() {
+            local needle="$1"
+            local list="${2:-}"
+            local entry
+            local -a entries
+
+            IFS=',' read -ra entries <<< "$list"
+
+            for entry in "${entries[@]}"; do
+              entry="${entry//[[:space:]]/}"
+              if [[ -n "$entry" && "$needle" == "$entry" ]]; then
+                return 0
+              fi
+            done
+
+            return 1
+          }
+
           repo="${REPO}"
 
           # ── Gitee · mirror push ──────────────────────────
           echo "::group::Gitee · ${repo}"
 
-          gitee_user="$(jq -rn --arg value "$GITEE_USERNAME" '$value | @uri')"
-          gitee_token="$(jq -rn --arg value "$GITEE_TOKEN" '$value | @uri')"
-
-          gitee_dir="$(mktemp -d)"
-
-          if run_with_retry "Clone ${repo} (Gitee)" \
-            clone_with_cleanup "${gitee_dir}/${repo}.git" --mirror \
-            "https://github.com/${SOURCE_ORG}/${repo}.git"; then
-
-            (
-              cd "${gitee_dir}/${repo}.git"
-
-              gitee_url="https://${gitee_user}:${gitee_token}@gitee.com/${GITEE_ORG}/${repo}.git"
-
-              if git remote get-url gitee >/dev/null 2>&1; then
-                git remote set-url gitee "$gitee_url"
-              else
-                git remote add gitee "$gitee_url"
-              fi
-
-              run_with_retry "Push ${repo} (Gitee)" \
-                git push --prune gitee \
-                "+refs/heads/*:refs/heads/*" \
-                "+refs/tags/*:refs/tags/*"
-              echo "✓ Gitee · ${repo}"
-            )
+          if list_contains "$repo" "${GITEE_SKIP_REPOS:-}"; then
+            echo "⏭️ Gitee · ${repo} is listed in GITEE_SKIP_REPOS, skipping"
           else
-            echo "::error::Failed to clone ${repo} for Gitee"
-            exit 1
+            # 凭据校验放在分支内：被 Gitee 跳过的仓库不应要求 Gitee 秘钥
+            require_secret "GITEE_USERNAME" "${GITEE_USERNAME:-}"
+            require_secret "GITEE_TOKEN" "${GITEE_TOKEN:-}"
+
+            gitee_user="$(jq -rn --arg value "$GITEE_USERNAME" '$value | @uri')"
+            gitee_token="$(jq -rn --arg value "$GITEE_TOKEN" '$value | @uri')"
+
+            gitee_dir="$(mktemp -d)"
+
+            if run_with_retry "Clone ${repo} (Gitee)" \
+              clone_with_cleanup "${gitee_dir}/${repo}.git" --mirror \
+              "https://github.com/${SOURCE_ORG}/${repo}.git"; then
+
+              (
+                cd "${gitee_dir}/${repo}.git"
+
+                gitee_url="https://${gitee_user}:${gitee_token}@gitee.com/${GITEE_ORG}/${repo}.git"
+
+                if git remote get-url gitee >/dev/null 2>&1; then
+                  git remote set-url gitee "$gitee_url"
+                else
+                  git remote add gitee "$gitee_url"
+                fi
+
+                run_with_retry "Push ${repo} (Gitee)" \
+                  git push --prune gitee \
+                  "+refs/heads/*:refs/heads/*" \
+                  "+refs/tags/*:refs/tags/*"
+                echo "✓ Gitee · ${repo}"
+              )
+            else
+              echo "::error::Failed to clone ${repo} for Gitee"
+              exit 1
+            fi
+
+            rm -rf "$gitee_dir"
           fi
 
-          rm -rf "$gitee_dir"
           echo "::endgroup::"
 
           # ── GitLab · LFS + refs/sync namespace push ──────
@@ -346,6 +413,8 @@ jobs:
           REPO_COUNT: ${{ needs.prepare.outputs.count }}
           SKIPPED_COUNT: ${{ needs.prepare.outputs.skipped_count }}
           SKIPPED_REPOS: ${{ needs.prepare.outputs.skipped }}
+          EMPTY_COUNT: ${{ needs.prepare.outputs.empty_count }}
+          EMPTY_REPOS: ${{ needs.prepare.outputs.empty }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -360,6 +429,8 @@ jobs:
 
           skipped_count="${SKIPPED_COUNT:-0}"
           skipped_repos="${SKIPPED_REPOS:-[]}"
+          empty_count="${EMPTY_COUNT:-0}"
+          empty_repos="${EMPTY_REPOS:-[]}"
 
           {
             echo "# 🌐 Public repository mirror sync"
@@ -371,6 +442,8 @@ jobs:
             echo "| Source | \`${SOURCE_ORG}\` |"
             echo "| Repositories | ${REPO_COUNT:-0} |"
             echo "| Ignored public repositories | ${skipped_count} |"
+            echo "| Empty repositories (skipped) | ${empty_count} |"
+            echo "| Gitee skip list | \`${GITEE_SKIP_REPOS:-}\` |"
             echo "| Sync (Gitee + GitLab) | $(status_icon "$SYNC_RESULT") ${SYNC_RESULT} |"
             echo
             echo "## 🚫 Ignored public repositories"
@@ -380,6 +453,17 @@ jobs:
               echo "No public repositories were ignored."
             else
               echo "$skipped_repos" |
+                jq -r '.[] | "- " + .'
+            fi
+
+            echo
+            echo "## 📭 Empty repositories"
+            echo
+
+            if [[ "$empty_count" -eq 0 ]]; then
+              echo "No empty repositories were found."
+            else
+              echo "$empty_repos" |
                 jq -r '.[] | "- " + .'
             fi
 
